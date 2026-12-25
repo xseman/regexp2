@@ -323,6 +323,16 @@ func (c *CharSet) Contains(ch rune) bool {
 	return c.charInSlow(ch)
 }
 
+// Prefix is how many characters text starts with that are in the set.
+func (c *CharSet) Prefix(text []rune) int {
+	for i, ch := range text {
+		if !c.Contains(ch) {
+			return i
+		}
+	}
+	return len(text)
+}
+
 func (c *CharSet) charInSlow(ch rune) bool {
 	val := false
 	// in s && !s.subtracted
@@ -482,6 +492,9 @@ func CharDescription(ch rune) string {
 // values from the Unicode character database, from UnicodeData.txt [UData], plus the U+200C
 // ZERO WIDTH NON-JOINER and U+200D ZERO WIDTH JOINER.
 func IsWordChar(r rune) bool {
+	if r < utf8.RuneSelf {
+		return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
+	}
 	//"L", "Mn", "Nd", "Pc"
 	return unicode.In(r,
 		unicode.Categories["L"], unicode.Categories["Mn"],
@@ -490,6 +503,9 @@ func IsWordChar(r rune) bool {
 }
 
 func IsECMAWordChar(r rune) bool {
+	if r < utf8.RuneSelf {
+		return IsWordChar(r)
+	}
 	return unicode.In(r,
 		unicode.Categories["L"], unicode.Categories["Mn"],
 		unicode.Categories["Nd"], unicode.Categories["Pc"])

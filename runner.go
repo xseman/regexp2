@@ -84,6 +84,9 @@ type Runner struct {
 	// start where earlier ones ended, so they keep it. FindNextMatch moves it
 	// to the match it returns and back.
 	landmarks *requiredLandmarkState
+	steps     int // operations executed since the match began, for timeoutEvery
+	seenLo    int // the least index of the text the match depends on so far
+	seenHi    int // one past the greatest
 }
 
 // run starts a search on rune input.
@@ -232,18 +235,26 @@ func (r *Runner) scan(rt []rune, textInfo *matchText, textstart, candidate, prev
 	// We never get here
 }
 
-func executeDefault(r *Runner) error {
+// timeoutEvery is how many operations run between two looks at the clock: an
+// operation takes nanoseconds, the clock ticks every 100 ms. A power of two.
+const timeoutEvery = 1024
 
+func executeDefault(r *Runner) error {
+	r.steps = 0
 	if err := r.goTo(0); err != nil {
 		return err
 	}
+
 	for {
 
 		if r.debug {
 			r.dumpState()
 		}
 
-		if !r.ignoreTimeout {
+		if r.steps++; r.steps%timeoutEvery == 0 && !r.ignoreTimeout {
+			if r.deadline == 0 { // a Scanner's match starts the clock only once it takes long
+				r.startTimeoutWatch()
+			}
 			if err := r.CheckTimeout(); err != nil {
 				return err
 			}
@@ -265,6 +276,7 @@ func executeDefault(r *Runner) error {
 		case syntax.Dispatch:
 			// Dispatch only peeks at the next rune. It consumes it after finding a
 			// matching branch, so a failed dispatch leaves the input position alone.
+			r.saw(r.Runtextpos + 1)
 			if r.forwardchars() < 1 {
 				break
 			}
@@ -640,6 +652,7 @@ func executeDefault(r *Runner) error {
 			}
 
 		case syntax.Bol:
+			r.sawBefore()
 			if r.leftchars() > 0 && !r.isLineBreak(r.charAt(r.textPos()-1)) {
 				break
 			}
@@ -647,6 +660,7 @@ func executeDefault(r *Runner) error {
 			continue
 
 		case syntax.Eol:
+			r.saw(r.textPos() + 1)
 			if r.rightchars() > 0 && !r.isLineBreak(r.charAt(r.textPos())) {
 				break
 			}
@@ -654,6 +668,7 @@ func executeDefault(r *Runner) error {
 			continue
 
 		case syntax.Boundary:
+			r.sawAround()
 			if !r.IsBoundary(r.textPos()) {
 				break
 			}
@@ -661,6 +676,7 @@ func executeDefault(r *Runner) error {
 			continue
 
 		case syntax.Nonboundary:
+			r.sawAround()
 			if r.IsBoundary(r.textPos()) {
 				break
 			}
@@ -668,6 +684,7 @@ func executeDefault(r *Runner) error {
 			continue
 
 		case syntax.ECMABoundary:
+			r.sawAround()
 			if !r.IsECMABoundary(r.textPos()) {
 				break
 			}
@@ -675,6 +692,7 @@ func executeDefault(r *Runner) error {
 			continue
 
 		case syntax.NonECMABoundary:
+			r.sawAround()
 			if r.IsECMABoundary(r.textPos()) {
 				break
 			}
@@ -682,6 +700,7 @@ func executeDefault(r *Runner) error {
 			continue
 
 		case syntax.Beginning:
+			r.sawBefore()
 			if r.leftchars() > 0 {
 				break
 			}
@@ -696,6 +715,7 @@ func executeDefault(r *Runner) error {
 			continue
 
 		case syntax.EndZ:
+			r.saw(r.textPos() + 2)
 			rchars := r.rightchars()
 			if rchars > 1 {
 				break
@@ -716,6 +736,7 @@ func executeDefault(r *Runner) error {
 			continue
 
 		case syntax.End:
+			r.saw(r.textPos() + 1)
 			if r.rightchars() > 0 {
 				break
 			}
@@ -756,6 +777,9 @@ func executeDefault(r *Runner) error {
 			continue
 
 		case syntax.Grapheme:
+			// where a cluster ends takes what lies around it
+			r.seenLo = -1
+			r.sawEnd()
 			if !r.TryMatchGrapheme(r.rightToLeft) {
 				break
 			}
@@ -784,6 +808,7 @@ func executeDefault(r *Runner) error {
 			c := r.operand(1)
 
 			if r.forwardchars() < c {
+				r.sawEnd()
 				break
 			}
 
@@ -804,6 +829,7 @@ func executeDefault(r *Runner) error {
 			c := r.operand(1)
 
 			if r.forwardchars() < c {
+				r.sawEnd()
 				break
 			}
 			ch := rune(r.operand(0))
@@ -823,6 +849,7 @@ func executeDefault(r *Runner) error {
 			c := r.operand(1)
 
 			if r.forwardchars() < c {
+				r.sawEnd()
 				break
 			}
 
@@ -849,10 +876,21 @@ func executeDefault(r *Runner) error {
 			ch := rune(r.operand(0))
 			i := c
 
-			for ; i > 0; i-- {
-				if r.forwardcharnext() != ch {
-					r.backwardnext()
-					break
+			if !r.rightToLeft {
+				text := r.Runtext[r.Runtextpos : r.Runtextpos+c]
+				n := 0
+				for n < len(text) && text[n] == ch {
+					n++
+				}
+				i -= n
+				r.Runtextpos += n
+				r.saw(r.Runtextpos + 1)
+			} else {
+				for ; i > 0; i-- {
+					if r.forwardcharnext() != ch {
+						r.backwardnext()
+						break
+					}
 				}
 			}
 
@@ -874,10 +912,21 @@ func executeDefault(r *Runner) error {
 			ch := rune(r.operand(0))
 			i := c
 
-			for ; i > 0; i-- {
-				if r.forwardcharnext() == ch {
-					r.backwardnext()
-					break
+			if !r.rightToLeft {
+				text := r.Runtext[r.Runtextpos : r.Runtextpos+c]
+				n := 0
+				for n < len(text) && text[n] != ch {
+					n++
+				}
+				i -= n
+				r.Runtextpos += n
+				r.saw(r.Runtextpos + 1)
+			} else {
+				for ; i > 0; i-- {
+					if r.forwardcharnext() == ch {
+						r.backwardnext()
+						break
+					}
 				}
 			}
 
@@ -899,10 +948,17 @@ func executeDefault(r *Runner) error {
 			set := r.code.Sets[r.operand(0)]
 			i := c
 
-			for ; i > 0; i-- {
-				if !set.Contains(r.forwardcharnext()) {
-					r.backwardnext()
-					break
+			if !r.rightToLeft {
+				n := set.Prefix(r.Runtext[r.Runtextpos : r.Runtextpos+c])
+				i -= n
+				r.Runtextpos += n
+				r.saw(r.Runtextpos + 1)
+			} else {
+				for ; i > 0; i-- {
+					if !set.Contains(r.forwardcharnext()) {
+						r.backwardnext()
+						break
+					}
 				}
 			}
 
@@ -1141,11 +1197,34 @@ func (r *Runner) goTo(newpos int) error {
 }
 
 func (r *Runner) textto(newpos int) {
+	r.saw(r.Runtextpos)
 	r.Runtextpos = newpos
 }
 
 func (r *Runner) trackto(newpos int) {
 	r.Runtrackpos = len(r.runtrack) - newpos
+}
+
+// saw notes that the match depends on the text up to end. Reading forward
+// only moves Runtextpos, so it is called where that goes back.
+func (r *Runner) saw(end int) {
+	r.seenHi = max(r.seenHi, end)
+}
+
+// sawEnd notes that the match depends on where the text ends.
+func (r *Runner) sawEnd() {
+	r.seenHi = r.Runtextend + 1
+}
+
+// sawBefore notes that the match depends on the character before the
+// current position, or on there being none.
+func (r *Runner) sawBefore() {
+	r.seenLo = min(r.seenLo, r.Runtextpos-1)
+}
+
+func (r *Runner) sawAround() {
+	r.sawBefore()
+	r.saw(r.Runtextpos + 1)
 }
 
 func (r *Runner) textstart() int {
@@ -1246,6 +1325,8 @@ func (r *Runner) trackPushNeg2(I1, I2 int) {
 }
 
 func (r *Runner) backtrack() error {
+	r.saw(r.Runtextpos)
+
 	newpos := r.runtrack[r.Runtrackpos]
 	r.Runtrackpos++
 
@@ -1359,6 +1440,7 @@ func (r *Runner) bump() int {
 
 func (r *Runner) forwardchars() int {
 	if r.rightToLeft {
+		r.sawBefore()
 		return r.Runtextpos
 	}
 	return r.Runtextend - r.Runtextpos
@@ -1367,6 +1449,7 @@ func (r *Runner) forwardchars() int {
 func (r *Runner) forwardcharnext() rune {
 	var ch rune
 	if r.rightToLeft {
+		r.sawBefore()
 		r.Runtextpos--
 		ch = r.Runtext[r.Runtextpos]
 	} else {
@@ -1387,11 +1470,14 @@ func (r *Runner) runematch(str []rune) bool {
 	c := len(str)
 	if !r.rightToLeft {
 		if r.Runtextend-r.Runtextpos < c {
+			r.sawEnd()
 			return false
 		}
 
 		pos = r.Runtextpos + c
+		r.saw(pos)
 	} else {
+		r.seenLo = min(r.seenLo, r.Runtextpos-c)
 		if r.Runtextpos-0 < c {
 			return false
 		}
@@ -1431,11 +1517,14 @@ func (r *Runner) refmatch(index, len int) bool {
 
 	if !r.rightToLeft {
 		if r.Runtextend-r.Runtextpos < len {
+			r.sawEnd()
 			return false
 		}
 
 		pos = r.Runtextpos + len
+		r.saw(pos)
 	} else {
+		r.seenLo = min(r.seenLo, r.Runtextpos-len)
 		if r.Runtextpos-0 < len {
 			return false
 		}
